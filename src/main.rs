@@ -36,6 +36,12 @@ struct Args {
     client_name: String,
     independent: bool,
     verbose: bool,
+    /// `--korg`: speak the Korg "PC I/F" protocol — the default, and for now
+    /// the only implemented one.
+    korg: bool,
+    /// `--roland`: speak the Roland protocol (SC-88 Pro). Not implemented
+    /// yet; accepted but inert, i.e. behaves like `--korg`.
+    roland: bool,
 }
 
 fn usage(program: &str) -> ! {
@@ -51,6 +57,9 @@ options:
   --independent      expose all four MIDI OUT ports (Default MIDI, MIDI Out,
                      Synth-A, Synth-B) like the driver's \"Independent Synth /
                      MIDI Out\" mode, instead of just \"Default MIDI\"
+  --korg             speak the Korg \"PC I/F\" protocol (default)
+  --roland           speak the Roland protocol for the SC-88 Pro (not yet
+                     implemented; currently behaves like --korg)
   -v, --verbose      log MIDI traffic to stderr
   -h, --help         show this help
 
@@ -66,6 +75,8 @@ fn parse_args() -> Args {
         client_name: "Korg NS5R".into(),
         independent: false,
         verbose: false,
+        korg: false,
+        roland: false,
     };
     let mut it = std::env::args();
     let program = it.next().unwrap_or_else(|| "serial-midi".into());
@@ -75,6 +86,8 @@ fn parse_args() -> Args {
                 args.client_name = it.next().unwrap_or_else(|| usage(&program));
             }
             "--independent" => args.independent = true,
+            "--korg" => args.korg = true,
+            "--roland" => args.roland = true,
             "-v" | "--verbose" => args.verbose = true,
             "-h" | "--help" => usage(&program),
             s if s.starts_with("--") => {
@@ -87,6 +100,10 @@ fn parse_args() -> Args {
                 usage(&program);
             }
         }
+    }
+    if args.korg && args.roland {
+        eprintln!("options --korg and --roland are mutually exclusive");
+        usage(&program);
     }
     if args.serial_path.is_empty() {
         usage(&program);

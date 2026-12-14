@@ -25,6 +25,9 @@ options:
 - `--independent` — expose all four MIDI OUT ports ("Default MIDI",
   "MIDI Out", "Synth-A", "Synth-B") as in the driver's "Independent Synth /
   MIDI Out" mode; by default a single port (device 0) is created
+- `--korg` — speak the Korg "PC I/F" protocol (default)
+- `--roland` — speak the Roland protocol for the SC-88 Pro (not yet
+  implemented; currently behaves like `--korg`)
 - `-v, --verbose` — log MIDI traffic to stderr
 
 Example session:
