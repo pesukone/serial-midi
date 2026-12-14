@@ -4,7 +4,7 @@ Rust re-implementation of the Korg NS5R rs232 MIDI protocol (and later potential
 
 ## Development environment
 
-- Work inside the Nix dev shell: `nix develop` (or let direnv activate it — `.envrc` runs `use flake`). The shell provides rustup, bindgen, and JDK 25 (for running Ghidra); `rust-toolchain.toml` pins the toolchain to `stable`.
+- Work inside the Nix dev shell: `nix develop` (or let direnv activate it — `.envrc` runs `use flake`). The shell provides rustup, bindgen, pkg-config (the `alsa` crate's `alsa-sys` needs it to find alsa-lib), and JDK 25 (for running Ghidra); `rust-toolchain.toml` pins the toolchain to `stable`.
 - Verify with the usual `cargo build` / `cargo test` — there is no CI, lint, or formatter config in the repo.
 
 ## Project state
@@ -13,10 +13,12 @@ Rust re-implementation of the Korg NS5R rs232 MIDI protocol (and later potential
   `src/serial.rs`): exposes the NS5R on a serial port as an ALSA sequencer
   client (ttymidi-style; one read port, one or four write ports), speaking the
   driver's `F5 <dev>` + `FF`-chunk framing for host→device and plain-MIDI
-  parsing for device→host, at hardcoded 38400 8N1. `cargo test` covers the
-  framing, the RX parser and the ALSA event ABI; `--independent` mirrors the
-  driver's 4-port mode. The driver's message-filter bits are not implemented
-  yet (policy, not protocol).
+  parsing for device→host, at hardcoded 38400 8N1. The sequencer client
+  (`src/alsaseq.rs`) is a thin layer over the `alsa` crate (`alsa::seq`:
+  `event_output_direct` dispatch, `Input::event_input`, `Event::new`/`new_ext`),
+  not hand-written FFI. `cargo test` covers the framing, the RX parser and the
+  event→wire rendering; `--independent` mirrors the driver's 4-port mode. The
+  driver's message-filter bits are not implemented yet (policy, not protocol).
 - RE findings for the NT driver are written up in `docs/korg-pc-if-driver.md` (driver internals, dispatch tables, function map) and `docs/serial-protocol.md` (wire protocol: 38400 8N1, `F5 <dev>` device select, `FF`+≤4-byte chunk framing on host→device for the "Default MIDI"/"MIDI Out" ports, raw for Synth-A/B, plain MIDI device→host).
 - RE findings for the **Roland RDSMIDNT** driver set are written up in `docs/roland-rdsmidnt-driver.md` (three-component architecture: MME DLL + kernel SYS + user-mode serial-engine EXE, IOCTL map, registry) and `docs/roland-serial-protocol.md` (wire protocol: 38400 8N1, raw MIDI both ways with `F5 <dev>` port select and a device→host `0xF4` suppression filter; per-model port maps for SC-88/Pro, SC-8850, SC-8820, SK-500).
 

@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use alsa::seq::EventType;
 use alsaseq::{Seq, Wire};
 use korg::{KorgLink, Message, MidiParser};
 use serial::SerialPort;
@@ -95,6 +96,7 @@ fn parse_args() -> Args {
 
 fn main() -> ExitCode {
     let args = parse_args();
+
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -104,17 +106,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Args) -> std::io::Result<()> {
-    let serial = SerialPort::open_baud(&args.serial_path, BAUD)
-        .map_err(|e| std::io::Error::other(format!("{}: {e}", args.serial_path)))?;
-
-    let seq = Seq::open(&args.client_name)?;
-    let rx_port = seq.create_read_port("KORG PC I/F MIDI Port")?;
-
+fn get_out_ports(client_name: &str, client_id: u8, independent: bool) -> &[(&str, u8)] {
     // Write ports: a single "Default MIDI" device, or all four (the driver's
     // "Independent Synth / MIDI Out" mode). Port ids map to F5 device
     // indices for framing.
-    let out_ports: &[(&str, u8)] = if args.independent {
+    let out_ports: &[(&str, u8)] = if independent {
         &[
             ("Default MIDI", DEV_DEFAULT_MIDI),
             ("MIDI Out", DEV_MIDI_OUT),
@@ -124,16 +120,10 @@ fn run(args: Args) -> std::io::Result<()> {
     } else {
         &[("KORG PC I/F MIDI Port", DEV_DEFAULT_MIDI)]
     };
-    let mut write_ports = Vec::new();
-    for (name, dev) in out_ports {
-        let port = seq.create_write_port(name)?;
-        write_ports.push((port, *dev));
-    }
 
-    let client_id = seq.client_id();
     eprintln!(
         "{client_id}:0 \"{}\" — MIDI IN (from instrument)",
-        args.client_name
+        client_name
     );
     for (i, (name, dev)) in out_ports.iter().enumerate() {
         eprintln!(
@@ -142,13 +132,36 @@ fn run(args: Args) -> std::io::Result<()> {
         );
     }
 
-    let seq = Arc::new(Mutex::new(seq));
+    out_ports
+}
 
-    // ---- Device → host: parse serial MIDI, emit events on the read port.
+fn open_seq(
+    client_name: &str,
+    independent: bool,
+) -> Result<(Arc<Mutex<Seq>>, u8, Vec<(u8, u8), std::alloc::Global>), std::io::Error> {
+    let seq = Seq::open(client_name)?;
+    let rx_port = seq.create_read_port("KORG PC I/F MIDI Port")?;
+
+    let out_ports = get_out_ports(client_name, seq.client_id(), independent);
+
+    let mut write_ports = Vec::new();
+    for (name, dev) in out_ports {
+        let port = seq.create_write_port(name)?;
+        write_ports.push((port, *dev));
+    }
+
+    Ok((Arc::new(Mutex::new(seq)), rx_port, write_ports))
+}
+
+// ---- Device → host: parse serial MIDI, emit events on the read port.
+fn read_port_events(
+    seq: &Arc<Mutex<Seq>>,
+    mut rx_serial: SerialPort,
+    rx_path: String,
+    rx_port: u8,
+    verbose: bool,
+) {
     let rx_seq = Arc::clone(&seq);
-    let rx_path = args.serial_path.clone();
-    let mut rx_serial = serial.try_clone()?;
-    let verbose = args.verbose;
     thread::spawn(move || {
         let mut parser = MidiParser::new();
         let mut buf = [0u8; 256];
@@ -177,6 +190,22 @@ fn run(args: Args) -> std::io::Result<()> {
             }
         }
     });
+}
+
+fn run(args: Args) -> std::io::Result<()> {
+    let serial = SerialPort::open_baud(&args.serial_path, BAUD)
+        .map_err(|e| std::io::Error::other(format!("{}: {e}", args.serial_path)))?;
+
+    let (seq, rx_port, write_ports) = open_seq(&args.client_name, args.independent)?;
+
+    let rx_seq = Arc::clone(&seq);
+    read_port_events(
+        &rx_seq,
+        serial.try_clone()?,
+        args.serial_path.clone(),
+        rx_port,
+        args.verbose,
+    );
 
     // ---- Host → device: receive events on the write ports, frame them onto
     // the wire. KorgLink owns the process-global F5 device-select cache.
@@ -203,15 +232,16 @@ fn run(args: Args) -> std::io::Result<()> {
         }
         // The seq poll fd only ever signals POLLIN; revents is not inspected.
         let guard = seq.lock().unwrap_or_else(|p| p.into_inner());
-        let res = guard.receive(|ev, payload| {
+        let res = guard.receive(|ev| {
             // Which of our write ports did this arrive on?
-            let Some(&(_, dev)) = write_ports.iter().find(|(port, _)| *port == ev.dest.port) else {
+            let dest = ev.get_dest().port;
+            let Some(&(_, dev)) = write_ports.iter().find(|(port, _)| *port as i32 == dest) else {
                 return;
             };
-            match alsaseq::event_to_wire(ev, payload, &mut scratch) {
+            match alsaseq::event_to_wire(ev, &mut scratch) {
                 Wire::Ignore => {}
                 Wire::Bytes(bytes) => {
-                    if verbose {
+                    if args.verbose {
                         eprintln!("out d{dev} {}", hex(bytes));
                     }
                     if let Err(e) = link.send(dev, bytes) {
@@ -233,40 +263,28 @@ fn emit(seq: &Seq, msg: &Message, port: u8) -> std::io::Result<()> {
             let (status, d1, d2) = (bytes[0], bytes[1], bytes[2]);
             let ch = status & 0x0f;
             match status {
-                0x80..=0xaf => seq.send_note(
-                    alsaseq_ev_of_status(status),
-                    port,
-                    ch,
-                    d1,
-                    d2,
-                ),
-                0xb0..=0xbf => seq.send_ctrl(
-                    alsaseq::EV_CONTROLLER,
-                    port,
-                    ch,
-                    d1 as u32,
-                    d2 as i32,
-                ),
+                0x80..=0xaf => seq.send_note(ev_of_status(status), port, ch, d1, d2),
+                0xb0..=0xbf => seq.send_ctrl(ev_of_status(status), port, ch, d1 as u32, d2 as i32),
                 0xc0..=0xdf => {
                     debug_assert_eq!(*len, 2);
-                    seq.send_ctrl(alsaseq_ev_of_status(status), port, ch, 0, d1 as i32)
+                    seq.send_ctrl(ev_of_status(status), port, ch, 0, d1 as i32)
                 }
                 0xe0..=0xef => {
                     let v = ((d2 as i32) << 7 | d1 as i32) - 8192;
-                    seq.send_ctrl(alsaseq::EV_PITCHBEND, port, ch, 0, v)
+                    seq.send_ctrl(ev_of_status(status), port, ch, 0, v)
                 }
                 0xf2 => seq.send_ctrl(
-                    alsaseq::EV_SONGPOS,
+                    ev_of_status(status),
                     port,
                     0,
                     (d2 as u32) << 7 | d1 as u32,
                     0,
                 ),
-                0xf1 | 0xf3 => seq.send_ctrl(alsaseq_ev_of_status(status), port, 0, d1 as u32, 0),
+                0xf1 | 0xf3 => seq.send_ctrl(ev_of_status(status), port, 0, d1 as u32, 0),
                 // F4/F5 are undefined; the parser never completes them as
                 // shorts, but stay defensive.
                 0xf4 | 0xf5 => Ok(()),
-                _ => seq.send_bare(alsaseq_ev_of_status(status), port),
+                _ => seq.send_bare(ev_of_status(status), port),
             }
         }
     }
@@ -281,24 +299,24 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Map a MIDI status byte to the ALSA sequencer event type to deliver it as.
-fn alsaseq_ev_of_status(status: u8) -> u8 {
+fn ev_of_status(status: u8) -> EventType {
     match status {
-        0x80..=0x8f => alsaseq::EV_NOTEOFF,
-        0x90..=0x9f => alsaseq::EV_NOTEON,
-        0xa0..=0xaf => alsaseq::EV_KEYPRESS,
-        0xb0..=0xbf => alsaseq::EV_CONTROLLER,
-        0xc0..=0xcf => alsaseq::EV_PGMCHANGE,
-        0xd0..=0xdf => alsaseq::EV_CHANPRESS,
-        0xe0..=0xef => alsaseq::EV_PITCHBEND,
-        0xf1 => alsaseq::EV_QFRAME,
-        0xf2 => alsaseq::EV_SONGPOS,
-        0xf3 => alsaseq::EV_SONGSEL,
-        0xf6 => alsaseq::EV_TUNE_REQUEST,
-        0xf8 => alsaseq::EV_CLOCK,
-        0xfa => alsaseq::EV_START,
-        0xfb => alsaseq::EV_CONTINUE,
-        0xfc => alsaseq::EV_STOP,
-        0xfe => alsaseq::EV_SENSING,
-        _ => alsaseq::EV_SYSEX, // F0/F7 never arrive here
+        0x80..=0x8f => EventType::Noteoff,
+        0x90..=0x9f => EventType::Noteon,
+        0xa0..=0xaf => EventType::Keypress,
+        0xb0..=0xbf => EventType::Controller,
+        0xc0..=0xcf => EventType::Pgmchange,
+        0xd0..=0xdf => EventType::Chanpress,
+        0xe0..=0xef => EventType::Pitchbend,
+        0xf1 => EventType::Qframe,
+        0xf2 => EventType::Songpos,
+        0xf3 => EventType::Songsel,
+        0xf6 => EventType::TuneRequest,
+        0xf8 => EventType::Clock,
+        0xfa => EventType::Start,
+        0xfb => EventType::Continue,
+        0xfc => EventType::Stop,
+        0xfe => EventType::Sensing,
+        _ => EventType::Sysex, // F0/F7 never arrive here
     }
 }

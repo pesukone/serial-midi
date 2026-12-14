@@ -24,6 +24,7 @@
           nativeBuildInputs = with pkgs; [
             rustup
             rustPlatform.bindgenHook
+            pkg-config
             jdk25
           ];
           buildInputs = with pkgs; [
