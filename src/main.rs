@@ -97,13 +97,23 @@ fn parse_args() -> Args {
 fn main() -> ExitCode {
     let args = parse_args();
 
-    match run(args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("serial-midi: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    let serial = SerialPort::open_baud(&args.serial_path, BAUD)
+        .map_err(|e| std::io::Error::other(format!("{}: {e}", args.serial_path)))
+        .unwrap();
+
+    let (seq, rx_port, write_ports) = open_seq(&args.client_name, args.independent).unwrap();
+
+    read_port_events(
+        Arc::clone(&seq),
+        serial.try_clone().unwrap(),
+        args.serial_path.clone(),
+        rx_port,
+        args.verbose,
+    );
+
+    send_events(&seq, serial, write_ports, args.verbose).unwrap();
+
+    ExitCode::SUCCESS
 }
 
 fn get_out_ports(client_name: &str, client_id: u8, independent: bool) -> &[(&str, u8)] {
@@ -155,13 +165,12 @@ fn open_seq(
 
 // ---- Device → host: parse serial MIDI, emit events on the read port.
 fn read_port_events(
-    seq: &Arc<Mutex<Seq>>,
+    rx_seq: Arc<Mutex<Seq>>,
     mut rx_serial: SerialPort,
     rx_path: String,
     rx_port: u8,
     verbose: bool,
 ) {
-    let rx_seq = Arc::clone(&seq);
     thread::spawn(move || {
         let mut parser = MidiParser::new();
         let mut buf = [0u8; 256];
@@ -190,69 +199,6 @@ fn read_port_events(
             }
         }
     });
-}
-
-fn run(args: Args) -> std::io::Result<()> {
-    let serial = SerialPort::open_baud(&args.serial_path, BAUD)
-        .map_err(|e| std::io::Error::other(format!("{}: {e}", args.serial_path)))?;
-
-    let (seq, rx_port, write_ports) = open_seq(&args.client_name, args.independent)?;
-
-    let rx_seq = Arc::clone(&seq);
-    read_port_events(
-        &rx_seq,
-        serial.try_clone()?,
-        args.serial_path.clone(),
-        rx_port,
-        args.verbose,
-    );
-
-    // ---- Host → device: receive events on the write ports, frame them onto
-    // the wire. KorgLink owns the process-global F5 device-select cache.
-    let mut link = KorgLink::new(serial);
-    let mut scratch = [0u8; 12];
-    let mut pfds = {
-        let guard = seq.lock().unwrap_or_else(|p| p.into_inner());
-        let mut p = vec![guard.poll_fd()?];
-        p[0].events = libc::POLLIN;
-        p
-    };
-
-    loop {
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
-        if rc < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        if rc == 0 {
-            continue;
-        }
-        // The seq poll fd only ever signals POLLIN; revents is not inspected.
-        let guard = seq.lock().unwrap_or_else(|p| p.into_inner());
-        let res = guard.receive(|ev| {
-            // Which of our write ports did this arrive on?
-            let dest = ev.get_dest().port;
-            let Some(&(_, dev)) = write_ports.iter().find(|(port, _)| *port as i32 == dest) else {
-                return;
-            };
-            match alsaseq::event_to_wire(ev, &mut scratch) {
-                Wire::Ignore => {}
-                Wire::Bytes(bytes) => {
-                    if args.verbose {
-                        eprintln!("out d{dev} {}", hex(bytes));
-                    }
-                    if let Err(e) = link.send(dev, bytes) {
-                        eprintln!("serial-midi: writing serial port: {e}");
-                    }
-                }
-            }
-        });
-        drop(guard);
-        res?;
-    }
 }
 
 /// Deliver one parsed MIDI message as an ALSA event on read port `port`.
@@ -287,6 +233,60 @@ fn emit(seq: &Seq, msg: &Message, port: u8) -> std::io::Result<()> {
                 _ => seq.send_bare(ev_of_status(status), port),
             }
         }
+    }
+}
+
+// ---- Host → device: receive events on the write ports, frame them onto
+// the wire. KorgLink owns the process-global F5 device-select cache.
+fn send_events(
+    seq: &Arc<Mutex<Seq>>,
+    serial: SerialPort,
+    write_ports: Vec<(u8, u8)>,
+    verbose: bool,
+) -> Result<(), std::io::Error> {
+    let mut link = KorgLink::new(serial);
+    let mut scratch = [0u8; 12];
+    let mut pfds = {
+        let guard = seq.lock().unwrap_or_else(|p| p.into_inner());
+        let mut p = vec![guard.poll_fd()?];
+        p[0].events = libc::POLLIN;
+        p
+    };
+
+    loop {
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 200) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if rc == 0 {
+            continue;
+        }
+        // The seq poll fd only ever signals POLLIN; revents is not inspected.
+        let guard = seq.lock().unwrap_or_else(|p| p.into_inner());
+        let res = guard.receive(|ev| {
+            // Which of our write ports did this arrive on?
+            let dest = ev.get_dest().port;
+            let Some(&(_, dev)) = write_ports.iter().find(|(port, _)| *port as i32 == dest) else {
+                return;
+            };
+            match alsaseq::event_to_wire(ev, &mut scratch) {
+                Wire::Ignore => {}
+                Wire::Bytes(bytes) => {
+                    if verbose {
+                        eprintln!("out d{dev} {}", hex(bytes));
+                    }
+                    if let Err(e) = link.send(dev, bytes) {
+                        eprintln!("serial-midi: writing serial port: {e}");
+                    }
+                }
+            }
+        });
+        drop(guard);
+        res?;
     }
 }
 
