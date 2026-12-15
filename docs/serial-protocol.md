@@ -24,7 +24,10 @@ Evidence tags used below:
 
 The Macintosh number (31.25 kbaud ≈ 2× the MIDI rate, i.e. the plain-MIDI-at-double-speed
 "TO HOST" mode) hints the port is a plain UART whose framing expectations change with the
-BPS setting; the Windows driver side is what we can pin down exactly.
+BPS setting; the Windows driver side is what we can pin down exactly. Manual citations
+(pp. 16–17, incl. "set the Global mode [041] BPS Select setting to 38.4 (refer to p.68)"
+for the IBM PC connection and the AG-001B/AG-004/AG-002B cable names) re-verified by OCR
+on 2026-12-15.
 
 ## Device → host direction (MIDI IN)
 
@@ -83,6 +86,11 @@ in the write path regardless of the flag.
 - **Devices 2/3 (Synth-A/B):** raw MIDI bytes, no `FF`, no chunking.
   [confirmed] Same function, dev 2/3 branch calls `SerialWriteRaw` @0x69f01f00.
 
+Before framing, the driver applies its per-device message-category filter
+(§ MIDI OUT transmit path in the driver doc: bits 1–6 for devices 0/1, bits
+9–14 for devices 2/3, one bit per message category). That is policy, not wire
+format — a gated-off message simply never reaches the serial port.
+
 ### Example
 
 Assuming nothing has been selected yet, sending a Program Change `C0 05` and a
@@ -118,8 +126,12 @@ Note also that the driver opens the COM port with `dwShareMode = 0`
 - [hypothesis] `FF`-framing exists because 38400 baud carries 3.072 bytes per
   MIDI-byte-time; framing re-synchronizes/re-buffers the receiving tone module's
   MIDI input pipeline, and `F5 <dev>` routes between the NS5R's internal tone
-  generator and its physical MIDI OUT (matching the driver's Synth vs MIDI Out
-  ports and the dialog's "Independent Synth / MIDI Out" option). Not verified.
+  generator and its physical MIDI OUT. The manual supports the routing half:
+  p.17 says that installing the Korg MIDI driver lets you "use the NS5R tone
+  generator and MIDI OUT as independent MIDI outputs" — exactly the
+  Synth-A/B vs MIDI Out split the `F5 <dev>` indices express and what the
+  dialog's "Independent Synth / MIDI Out" option exposes. Not verified on
+  hardware.
 
 ## Contrast: ttymidi framing
 

@@ -22,6 +22,19 @@ impl SerialPort {
             // O_NOCTTY: never make the modem line our controlling terminal.
             .custom_flags(libc::O_NOCTTY)
             .open(path)?;
+        // Exclusive claim of the port, mirroring the Windows driver's
+        // dwShareMode = 0: a second instance must not be able to interleave
+        // its own F5 device selects onto the same cable. flock is advisory
+        // (it binds tools that also flock, not ones that don't); descriptors
+        // from try_clone share the lock — same open file description.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("port already in use ({e})"),
+            ));
+        }
         configure(file.as_raw_fd(), baud)?;
         Ok(Self { file })
     }

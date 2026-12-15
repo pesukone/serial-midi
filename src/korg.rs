@@ -61,11 +61,10 @@ impl MidiParser {
 
     /// Feed one received byte; returns the message completed by it, if any.
     pub fn push(&mut self, b: u8) -> Option<Message> {
-        // System real-time: delivered immediately, never disturbs state.
+        // System real-time: delivered immediately, never disturbs state —
+        // and never joins a running sysex payload (the driver delivers it as
+        // its own message; see docs/korg-pc-if-driver.md § MIDI IN path).
         if b >= 0xF8 {
-            if self.in_sysex && self.sysex.len() < MAX_SYSEX {
-                self.sysex.push(b);
-            }
             return Some(Message::Short {
                 bytes: [b, 0, 0],
                 len: 1,
@@ -73,6 +72,13 @@ impl MidiParser {
         }
 
         if b >= 0x80 {
+            // System bytes (F0–F7) clear the running status, exactly like
+            // the driver: a channel status must not resume across them.
+            if b >= 0xF0 {
+                self.running = 0;
+                self.run_expect = 0;
+            }
+
             // A status byte arriving mid-sysex terminates the sysex (the
             // driver emits an error there; we simply discard it).
             let was_in_sysex = std::mem::take(&mut self.in_sysex);
@@ -149,7 +155,7 @@ impl MidiParser {
         if self.expect == 0 {
             let len = self.got;
             let bytes = self.buf;
-            if self.running < 0xF0 {
+            if self.running != 0 {
                 // Running status: collection restarts with the status byte.
                 self.buf = [self.running, 0, 0];
                 self.got = 1;
@@ -361,7 +367,8 @@ mod tests {
             }]
         );
 
-        // Real-time inside sysex: delivered, sysex continues.
+        // Real-time inside sysex: delivered as its own message and kept out
+        // of the sysex payload (the driver does the same).
         let msgs = parse(&[0xF0, 0xF8, 0x42, 0xF7]);
         assert_eq!(
             msgs,
@@ -370,7 +377,7 @@ mod tests {
                     bytes: [0xF8, 0, 0],
                     len: 1
                 },
-                Message::Sysex(vec![0xF0, 0xF8, 0x42, 0xF7]),
+                Message::Sysex(vec![0xF0, 0x42, 0xF7]),
             ]
         );
 
@@ -402,6 +409,61 @@ mod tests {
                 Message::Short {
                     bytes: [0xF6, 0, 0],
                     len: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn running_status_does_not_survive_system_bytes() {
+        // The driver clears running status on every F0–F7 byte: the data
+        // bytes after the F1 must not resume the note-on under the old
+        // status — they are orphans.
+        let msgs = parse(&[0x90, 0x3C, 0x7F, 0xF1, 0x03, 0x40, 0x41]);
+        assert_eq!(
+            msgs,
+            vec![
+                Message::Short {
+                    bytes: [0x90, 0x3C, 0x7F],
+                    len: 3
+                },
+                Message::Short {
+                    bytes: [0xF1, 0x03, 0],
+                    len: 2
+                },
+            ]
+        );
+
+        // Same after a complete sysex: the trailing data bytes are orphans
+        // until a fresh status arrives.
+        let msgs = parse(&[0x90, 0x3C, 0x7F, 0xF0, 0x42, 0xF7, 0x40, 0x41]);
+        assert_eq!(
+            msgs,
+            vec![
+                Message::Short {
+                    bytes: [0x90, 0x3C, 0x7F],
+                    len: 3
+                },
+                Message::Sysex(vec![0xF0, 0x42, 0xF7]),
+            ]
+        );
+
+        // A fresh status after a system byte still sets running status.
+        let msgs = parse(&[0xF1, 0x03, 0x90, 0x3C, 0x3E, 0x40, 0x41]);
+        assert_eq!(
+            msgs,
+            vec![
+                Message::Short {
+                    bytes: [0xF1, 0x03, 0],
+                    len: 2
+                },
+                Message::Short {
+                    bytes: [0x90, 0x3C, 0x3E],
+                    len: 3
+                },
+                Message::Short {
+                    bytes: [0x90, 0x40, 0x41],
+                    len: 3
                 },
             ]
         );
